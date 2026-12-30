@@ -74,3 +74,37 @@ def test_invalid_policy_and_workload(make_policy, make_workload):
         )
     with pytest.raises(ValidationError):
         make_workload(cache={"hit_rate": "1.2", "input_share_reused_on_hit": "0.5"})
+
+
+@pytest.mark.parametrize("version", [True, False, 1.0, "1", 2])
+def test_policy_version_must_be_integer_one(make_policy, version):
+    with pytest.raises(ValidationError, match="version"):
+        BudgetPolicy.model_validate({**make_policy().model_dump(), "version": version})
+
+
+@pytest.mark.parametrize(
+    "updates, error",
+    [
+        ({"allow_complex_fallback": True}, "allow_complex_fallback requires"),
+        ({"allow_complex_fallback": "true"}, "allow_complex_fallback"),
+        ({"degrade_at_fraction": "0.80"}, "degrade_at_fraction below 1 requires"),
+        (
+            {"on_budget_breach": "degrade_to_mini", "degrade_at_fraction": "0"},
+            "degrade_at_fraction",
+        ),
+        (
+            {"on_budget_breach": "degrade_to_mini", "degrade_at_fraction": "1.01"},
+            "degrade_at_fraction",
+        ),
+    ],
+)
+def test_policy_rejects_invalid_fallback_settings(make_policy, updates, error):
+    with pytest.raises(ValidationError, match=error):
+        make_policy(**updates)
+
+
+def test_catalog_accepts_longer_pricing_descriptions(catalog):
+    payload = catalog.model_dump()
+    payload["disclaimer"] = "Reference rates. " * 12
+    payload["providers"]["aws.bedrock"]["rate_scope"] = "On-demand text rates. " * 10
+    PricingCatalog.model_validate(payload)

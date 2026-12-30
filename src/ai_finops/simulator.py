@@ -6,12 +6,26 @@ from decimal import Context, Decimal, localcontext
 from typing import Literal
 
 from ai_finops.catalog import TIERS, PricingCatalog
-from ai_finops.config import BudgetPolicy, RequestShape, Tier, TrafficClass, Workload
-from ai_finops.ledger import LedgerRecord, Scenario
+from ai_finops.config import (
+    FULL_CAP,
+    BudgetPolicy,
+    ProjectPolicy,
+    RequestShape,
+    Tier,
+    TrafficClass,
+    Workload,
+)
+from ai_finops.ledger import LedgerRecord, Scenario, aggregate_records
 
 ZERO = Decimal(0)
 MATH = Context(prec=50)
-Trigger = Literal["request_token_ceiling", "project_monthly_cap", "team_monthly_cap"]
+Trigger = Literal[
+    "request_token_ceiling",
+    "project_monthly_cap",
+    "team_monthly_cap",
+    "project_soft_threshold",
+    "team_soft_threshold",
+]
 
 
 @dataclass(frozen=True)
@@ -68,6 +82,25 @@ class WorkloadResult:
 
 
 @dataclass(frozen=True)
+class BudgetUtilization:
+    scope_id: str
+    monthly_cap_usd: Decimal
+    guarded_spend_usd: Decimal
+
+    @property
+    def remaining_usd(self) -> Decimal:
+        return MATH.subtract(self.monthly_cap_usd, self.guarded_spend_usd)
+
+    @property
+    def utilization_pct(self) -> Decimal | None:
+        if self.monthly_cap_usd == 0:
+            return None
+        return MATH.divide(
+            MATH.multiply(self.guarded_spend_usd, Decimal(100)), self.monthly_cap_usd
+        )
+
+
+@dataclass(frozen=True)
 class SimulationResult:
     catalog: PricingCatalog
     workloads: tuple[WorkloadResult, ...]
@@ -76,6 +109,8 @@ class SimulationResult:
     guarded: ScenarioMetrics
     ledger: tuple[LedgerRecord, ...]
     events: tuple[GuardrailEvent, ...]
+    project_budgets: tuple[BudgetUtilization, ...] = ()
+    team_budgets: tuple[BudgetUtilization, ...] = ()
 
 
 @dataclass
@@ -84,18 +119,20 @@ class BudgetState:
     project_spend: dict[str, Decimal] = field(default_factory=dict)
     team_spend: dict[str, Decimal] = field(default_factory=dict)
 
-    def remaining(self, project_id: str) -> tuple[Decimal, Decimal]:
+    def remaining(self, project_id: str, fraction: Decimal = FULL_CAP) -> tuple[Decimal, Decimal]:
         project = self.policy.projects[project_id]
         team = self.policy.teams[project.team_id]
         return (
-            project.monthly_cap_usd - self.project_spend.get(project_id, ZERO),
-            team.monthly_cap_usd - self.team_spend.get(project.team_id, ZERO),
+            project.monthly_cap_usd * fraction - self.project_spend.get(project_id, ZERO),
+            team.monthly_cap_usd * fraction - self.team_spend.get(project.team_id, ZERO),
         )
 
-    def admit(self, project_id: str, requests: int, cost: Decimal) -> int:
+    def admit(
+        self, project_id: str, requests: int, cost: Decimal, fraction: Decimal = FULL_CAP
+    ) -> int:
         if not cost:
             return requests
-        remaining = min(self.remaining(project_id))
+        remaining = max(ZERO, min(self.remaining(project_id, min(fraction, FULL_CAP))))
         served = requests if remaining >= cost * requests else int(remaining // cost)
         spend = served * cost
         team_id = self.policy.projects[project_id].team_id
@@ -103,12 +140,34 @@ class BudgetState:
         self.team_spend[team_id] = self.team_spend.get(team_id, ZERO) + spend
         return served
 
-    def budget_triggers(self, project_id: str, next_cost: Decimal) -> tuple[Trigger, ...]:
+    def budget_triggers(
+        self, project_id: str, next_cost: Decimal, fraction: Decimal = FULL_CAP
+    ) -> tuple[Trigger, ...]:
         project, team = self.remaining(project_id)
+        soft_project, soft_team = self.remaining(project_id, fraction)
+        triggers: list[Trigger] = []
+        if project < next_cost:
+            triggers.append("project_monthly_cap")
+        elif soft_project < next_cost:
+            triggers.append("project_soft_threshold")
+        if team < next_cost:
+            triggers.append("team_monthly_cap")
+        elif soft_team < next_cost:
+            triggers.append("team_soft_threshold")
+        return tuple(triggers)
+
+    def project_budgets(self) -> tuple[BudgetUtilization, ...]:
         return tuple(
-            trigger
-            for trigger, remaining in (("project_monthly_cap", project), ("team_monthly_cap", team))
-            if remaining < next_cost
+            BudgetUtilization(
+                scope_id, project.monthly_cap_usd, self.project_spend.get(scope_id, ZERO)
+            )
+            for scope_id, project in sorted(self.policy.projects.items())
+        )
+
+    def team_budgets(self) -> tuple[BudgetUtilization, ...]:
+        return tuple(
+            BudgetUtilization(scope_id, team.monthly_cap_usd, self.team_spend.get(scope_id, ZERO))
+            for scope_id, team in sorted(self.policy.teams.items())
         )
 
 
@@ -186,6 +245,25 @@ def record(
     )
 
 
+def fallback_quote(
+    catalog: PricingCatalog,
+    project: ProjectPolicy,
+    workload: Workload,
+    cohort: Cohort,
+    cost: Decimal,
+) -> tuple[Cohort, Decimal] | None:
+    if (
+        project.on_budget_breach != "degrade_to_mini"
+        or cohort.tier == "fast_mini"
+        or (cohort.traffic_class == "complex" and not project.allow_complex_fallback)
+    ):
+        return None
+    # Assume a model switch misses the target model's cache.
+    fallback = replace(cohort, tier="fast_mini", cached_tokens=0)
+    fallback_cost = cohort_cost(catalog, workload, fallback)
+    return (fallback, fallback_cost) if fallback_cost < cost else None
+
+
 def enforce(
     catalog: PricingCatalog,
     budget: BudgetState,
@@ -195,12 +273,14 @@ def enforce(
     guarded: list[LedgerRecord],
 ) -> GuardrailEvent | None:
     project = budget.policy.projects[workload.project_id]
+    degraded = 0
     if cohort.shape.input_tokens + cohort.shape.output_tokens > project.max_tokens_per_request:
         triggers: tuple[Trigger, ...] = ("request_token_ceiling",)
         attempted = cohort.requests
-        degraded = 0
     else:
-        served = budget.admit(workload.project_id, cohort.requests, cost)
+        quote = fallback_quote(catalog, project, workload, cohort, cost)
+        threshold = project.degrade_at_fraction if quote is not None else FULL_CAP
+        served = budget.admit(workload.project_id, cohort.requests, cost, threshold)
         if served:
             guarded.append(
                 record(
@@ -215,30 +295,22 @@ def enforce(
         attempted = cohort.requests - served
         if not attempted:
             return None
-        triggers = budget.budget_triggers(workload.project_id, cost)
-        degraded = 0
-        if (
-            project.on_budget_breach == "degrade_to_mini"
-            and cohort.tier != "fast_mini"
-            and (cohort.traffic_class == "routine" or project.allow_complex_fallback)
-        ):
-            # Assume a model switch misses the target model's cache.
-            fallback = replace(cohort, tier="fast_mini", cached_tokens=0)
-            fallback_cost = cohort_cost(catalog, workload, fallback)
-            if fallback_cost < cost:
-                degraded = budget.admit(workload.project_id, attempted, fallback_cost)
-                if degraded:
-                    guarded.append(
-                        record(
-                            catalog,
-                            budget.policy,
-                            workload,
-                            replace(fallback, requests=degraded),
-                            "guarded",
-                            fallback_cost,
-                            fallback=True,
-                        )
+        triggers = budget.budget_triggers(workload.project_id, cost, threshold)
+        if quote is not None:
+            fallback, fallback_cost = quote
+            degraded = budget.admit(workload.project_id, attempted, fallback_cost)
+            if degraded:
+                guarded.append(
+                    record(
+                        catalog,
+                        budget.policy,
+                        workload,
+                        replace(fallback, requests=degraded),
+                        "guarded",
+                        fallback_cost,
+                        fallback=True,
                     )
+                )
     return GuardrailEvent(
         workload.workload_id,
         workload.project_id,
@@ -304,6 +376,7 @@ def simulate(
                 event = enforce(catalog, budget, workload, cohort, cost, guarded)
                 if event:
                     events.append(event)
+            guarded = aggregate_records(guarded)
             all_records["baseline"].extend(baseline)
             all_records["tiered_cached"].extend(tiered_cached)
             all_records["guarded"].extend(guarded)
@@ -326,4 +399,6 @@ def simulate(
             guarded=summarize(total_demand, all_records["guarded"]),
             ledger=tuple(row for rows in all_records.values() for row in rows),
             events=tuple(events),
+            project_budgets=budget.project_budgets(),
+            team_budgets=budget.team_budgets(),
         )

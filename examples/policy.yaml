@@ -2,7 +2,7 @@ version: 1
 teams:
   digital-services:
     cost_center: CC-DEMO-100
-    monthly_cap_usd: "2644.26"
+    monthly_cap_usd: "2400.00"
   operations:
     cost_center: CC-DEMO-200
     monthly_cap_usd: "700.00"
@@ -19,6 +19,7 @@ projects:
     max_tokens_per_request: 10000
     requests_per_minute: 1000
     on_budget_breach: degrade_to_mini
+    degrade_at_fraction: "0.85"
   document-synthesis:
     team_id: operations
     monthly_cap_usd: "600.00"

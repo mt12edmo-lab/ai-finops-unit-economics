@@ -4,6 +4,7 @@ disclaimer: Rates are dated public reference snapshots for planning. Actual invo
 providers:
   aws.bedrock:
     source: https://assets.claude.com/b53f28c41b080e9544977cc2e67c482f1a137781.pdf#page=10
+    pricing_page: https://aws.amazon.com/bedrock/pricing/
     rate_scope: Bedrock Standard, Global Cross Region, text requests up to 200,000 input tokens
     tiers:
       frontier:
@@ -26,6 +27,7 @@ providers:
         cached_input_per_million: "0.10"
   azure.ai.openai:
     source: https://devblogs.microsoft.com/foundry/whats-new-in-azure-ai-foundry-august-2025/#pricing-per-1m-tokens
+    pricing_page: https://azure.microsoft.com/en-us/pricing/details/azure-openai/
     rate_scope: Azure OpenAI Global Standard, GPT-5 text tokens
     tiers:
       frontier:

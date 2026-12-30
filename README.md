@@ -26,13 +26,13 @@ From the repository root, use Python 3.11 or newer.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
-mkdir -p out
 
+ai-finops --version
 ai-finops validate-policy --policy examples/policy.yaml
-ai-finops simulate --policy examples/policy.yaml --workload examples/workloads/*.yaml \
-  --ledger-json out/chargeback.json --ledger-csv out/chargeback.csv > out/simulation.json
 ai-finops report --policy examples/policy.yaml --workload examples/workloads/*.yaml \
   --html-out out/report.html
+ai-finops simulate --policy examples/policy.yaml --workload examples/workloads/*.yaml \
+  --ledger-json out/chargeback.json --ledger-csv out/chargeback.csv > out/simulation.json
 ai-finops export-gateway --policy examples/policy.yaml --yaml-out out/gateway.yaml
 ```
 
@@ -50,9 +50,13 @@ Cost per 1,000 divides estimated monthly spend by the number of requests served 
 
 Workload profiles specify monthly volume, token counts for routine and complex requests, and the share eligible for routine routing. The engine rounds routine volume, lower-tier allocations, and cache-hit counts down to whole requests. Any routing remainder stays on frontier. A cache hit prices the specified fraction of input at the catalog cache-read rate, or at the stated discount from the full input rate. The simulation treats semantic matches as reusable input. It bills all output tokens and does not serve cached answers.
 
-The engine processes workloads by ID, then complex before routine, frontier before balanced before fast/mini, and cache hits before misses. Caps are shared across workloads in the same project or team. The engine admits a request that fits the remaining cap exactly. A budget breach can move an eligible request to fast/mini if that tier is cheaper on a cache miss and both caps still permit it. Complex fallback requires an explicit policy setting. A token ceiling breach always blocks the request. Cohort order affects which traffic wins scarce budget.
+The engine processes workloads by ID, then complex before routine, frontier before balanced before fast/mini, and cache hits before misses. Caps are shared across workloads in the same project or team. A request that fits both hard caps exactly can proceed.
 
-Chargeback files contain aggregated cohorts with a `scenario` column. Filter to `guarded` for one policy's projected charges. The ledger includes integer input, output, and cache-read token totals. Total input includes cache reads. USD estimates are decimal strings so consumers can preserve precision. The ledger includes the current `gen_ai.provider.name` field and the requested legacy `gen_ai.system` field. [OpenTelemetry GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
+A project with `on_budget_breach: degrade_to_mini` can set `degrade_at_fraction` between 0 (exclusive) and 1 (inclusive). When the next planned request would cross that share of either the project cap or the shared team cap, eligible traffic moves to fast/mini. The threshold defaults to 1, so existing policies switch routes only when a hard cap would be exceeded. Fallback assumes a cache miss, must cost less than the planned route, and must fit both hard caps. Complex fallback requires explicit opt-in. A token ceiling breach always blocks the request. Cohort order determines which traffic uses available budget first.
+
+The report and CLI list guarded spend, remaining headroom, and utilization for each project and team. A project can have unused budget after its team reaches the cap. Utilization is N/A when a cap is zero. The workload table shows guarded cost per 1,000 served and how many requests moved to fast/mini.
+
+Chargeback files contain aggregated cohorts with a `scenario` column. Filter to `guarded` for one policy's projected charges. The ledger includes integer input, output, and cache-read token totals. Total input includes cache reads. The CLI summary and ledger use fixed-point USD strings to preserve precision. Ledger CSV uses lowercase `true` and `false` for the fallback flag. The ledger includes the current `gen_ai.provider.name` field and the requested legacy `gen_ai.system` field. [OpenTelemetry GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
 
 ## Implementation Boundaries
 
@@ -69,7 +73,7 @@ Chargeback files contain aggregated cohorts with a `scenario` column. Filter to 
 
 Workloads, project IDs, and cost centers are 100% synthetic. The repository contains zero proprietary employer or client assets and requires zero cloud credentials. Runtime simulation and exports use local inputs only.
 
-The catalog uses public rates compiled on **December 29, 2026**. These are reference snapshots for planning. Actual invoices depend on deployment, region, usage, and commercial terms. Tier and latency labels are simulator classifications. [Anthropic Bedrock list prices](https://assets.claude.com/b53f28c41b080e9544977cc2e67c482f1a137781.pdf#page=10) · [Microsoft Foundry GPT-5 rates](https://devblogs.microsoft.com/foundry/whats-new-in-azure-ai-foundry-august-2025/#pricing-per-1m-tokens) · [Google Cloud Gemini rates](https://cloud.google.com/model-garden/pricing)
+The catalog uses public rates compiled on **December 29, 2026**. These are reference snapshots for planning. Actual invoices depend on deployment, region, usage, and commercial terms. Tier and latency labels are simulator classifications. Gemini 2.5 is the reference generation and its rates remain published on the Google Cloud pricing page. [Anthropic Bedrock list prices](https://assets.claude.com/b53f28c41b080e9544977cc2e67c482f1a137781.pdf#page=10) · [Azure OpenAI pricing](https://azure.microsoft.com/en-us/pricing/details/azure-openai/) · [Microsoft Foundry GPT-5 snapshot rates](https://devblogs.microsoft.com/foundry/whats-new-in-azure-ai-foundry-august-2025/#pricing-per-1m-tokens) · [Google Cloud Gemini rates](https://cloud.google.com/model-garden/pricing)
 
 ## Verification
 
