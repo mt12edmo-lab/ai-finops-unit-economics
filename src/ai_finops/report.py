@@ -5,13 +5,15 @@ from html import escape
 from pathlib import Path
 
 from ai_finops.catalog import PROVIDER_LABELS
-from ai_finops.simulator import SimulationResult, savings_pct
+from ai_finops.simulator import BudgetUtilization, SimulationResult, savings_pct
 
 SCENARIOS = ("Frontier baseline", "Tiered + cached", "With guardrails")
 TRIGGER_LABELS = {
     "request_token_ceiling": "Request token ceiling",
     "project_monthly_cap": "Project monthly cap",
     "team_monthly_cap": "Team monthly cap",
+    "project_soft_threshold": "Project soft threshold",
+    "team_soft_threshold": "Team soft threshold",
 }
 
 STYLES = """
@@ -54,7 +56,7 @@ main { padding: 1.6rem 0 2.6rem; }
 .bar:nth-child(2) .fill { background: #078574; }
 .bar:nth-child(3) .fill { background: #224e65; }
 .scroll { overflow-x: auto; }
-.scroll:focus-visible, summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.scroll:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; font-variant-numeric: tabular-nums; }
 th, td { padding: .58rem .7rem; text-align: left; border-bottom: 1px solid var(--line); }
 thead { background: #eaf2f5; }
@@ -63,19 +65,32 @@ tbody th { font-weight: 650; }
 tbody tr:last-child > * { border-bottom: 0; }
 .num { text-align: right; white-space: nowrap; }
 .detail { display: block; color: var(--muted); font-weight: 400; font-size: .8rem; }
-details { margin-top: 1.1rem; }
-summary { cursor: pointer; font-weight: 700; }
-details .scroll { margin-top: .65rem; }
+#triggers { margin-bottom: .65rem; }
 footer { margin-top: 1.15rem; color: var(--muted); font-size: .87rem; }
 footer p + p { margin-top: .4rem; }
 @media (min-width: 880px) {
   .portfolio { grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr); gap: 1.25rem; }
 }
 @media print {
+  @page { margin: .55in; }
   body { background: white; }
   header { color: var(--ink); background: white; }
+  .wrap { width: 100%; }
+  header .wrap, main { padding: .7rem 0; }
   header p, .snapshot { color: var(--muted); }
-  .panel, .card { break-inside: avoid; }
+  .cards { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; }
+  .card { padding: .55rem .65rem; }
+  .card strong { font-size: 1.4rem; }
+  .card p, .note { font-size: .78rem; }
+  .panel { margin-top: .65rem; padding: .75rem; }
+  .portfolio { display: block; }
+  .bars { display: none; }
+  h2 { break-after: avoid; }
+  .card, tr { break-inside: avoid; }
+  .scroll { overflow: visible; }
+  table { font-size: .72rem; }
+  th, td { padding: .3rem; }
+  thead .num { white-space: normal; }
 }
 """
 
@@ -90,6 +105,21 @@ def percent(value: Decimal | None) -> str:
 
 def report_text(value: str) -> str:
     return escape(value.replace("\u2014", " - "))
+
+
+def budget_headroom(value: Decimal) -> str:
+    return "&lt; $0.01" if 0 < value < Decimal("0.01") else dollars(value)
+
+
+def budget_rows(items: tuple[BudgetUtilization, ...], scope: str) -> str:
+    return "".join(
+        f'<tr><th scope="row">{escape(item.scope_id)}<span class="detail">{scope}</span></th>'
+        f'<td class="num">{dollars(item.monthly_cap_usd)}</td>'
+        f'<td class="num">{dollars(item.guarded_spend_usd)}</td>'
+        f'<td class="num">{budget_headroom(item.remaining_usd)}</td>'
+        f'<td class="num">{percent(item.utilization_pct)}</td></tr>'
+        for item in items
+    )
 
 
 def render_html(result: SimulationResult) -> str:
@@ -137,7 +167,9 @@ def render_html(result: SimulationResult) -> str:
         f'<td class="num">{dollars(item.tiered_cached.monthly_usd)}</td>'
         f'<td class="num">{percent(savings_pct(item.baseline.monthly_usd, item.tiered_cached.monthly_usd))}</td>'
         f'<td class="num">{dollars(item.guarded.monthly_usd)}</td>'
+        f'<td class="num">{dollars(item.guarded.usd_per_1000_served)}</td>'
         f'<td class="num">{item.guarded.served:,}</td>'
+        f'<td class="num">{item.guarded.degraded:,}</td>'
         f'<td class="num">{item.guarded.blocked:,}</td></tr>'
         for item in result.workloads
     )
@@ -187,16 +219,27 @@ def render_html(result: SimulationResult) -> str:
 </div></section>
 <section class="panel" aria-labelledby="workloads">
 <h2 id="workloads">Workload economics</h2>
-<p class="note">Spend and request counts are monthly. Savings use the full-volume case.</p>
+<p class="note">Spend and request counts are monthly. Savings use the full-volume case. Unit costs and request counts reflect guardrails.</p>
 <div class="scroll" tabindex="0" role="region" aria-label="Workload comparison table">
 <table><thead><tr><th scope="col">Workload</th><th class="num" scope="col">Baseline</th>
 <th class="num" scope="col">Tiered + cached</th><th class="num" scope="col">Savings</th>
-<th class="num" scope="col">Guarded</th><th class="num" scope="col">Served</th>
+<th class="num" scope="col">Guarded spend</th><th class="num" scope="col">Cost / 1,000 served</th>
+<th class="num" scope="col">Served</th><th class="num" scope="col">Fallback</th>
 <th class="num" scope="col">Blocked</th></tr></thead><tbody>{workload_rows}</tbody></table>
 </div></section>
-<details class="panel"><summary>Guardrail triggers ({len(result.events):,} cohorts)</summary>
+<section class="panel" aria-labelledby="budgets">
+<h2 id="budgets">Budget cap utilization</h2>
+<p class="note">Projects draw from shared team budgets. Utilization is based on guarded spend.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Budget cap utilization table">
+<table><thead><tr><th scope="col">Scope</th><th class="num" scope="col">Monthly cap</th>
+<th class="num" scope="col">Guarded spend</th><th class="num" scope="col">Remaining</th>
+<th class="num" scope="col">Utilization</th></tr></thead>
+<tbody>{budget_rows(result.team_budgets, "Team")}{budget_rows(result.project_budgets, "Project")}</tbody></table>
+</div></section>
+<section class="panel" aria-labelledby="triggers">
+<h2 id="triggers">Guardrail triggers ({len(result.events):,} cohorts)</h2>
 {event_table}
-</details>
+</section>
 <footer>
 <p>{report_text(result.catalog.disclaimer)}</p>
 <p>Estimates cover text inference and cached input reads. They exclude cache writes, storage, retrieval, fees, and taxes. Tier labels express planning assumptions. Quality and latency require separate measurement.</p>

@@ -2,12 +2,13 @@
 
 import csv
 import json
+from collections.abc import Iterable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, field_serializer, model_validator
+from pydantic import Field, StrictBool, field_serializer, model_validator
 
 from ai_finops.config import Identifier, PositiveInt, Provider, Spec, Tier, TrafficClass
 
@@ -33,7 +34,7 @@ class LedgerRecord(Spec):
     output_tokens: TokenCount = Field(alias="gen_ai.usage.output_tokens")
     cached_input_tokens: TokenCount = Field(alias="gen_ai.usage.cache_read.input_tokens")
     estimated_cost_usd: Cost
-    budget_fallback: bool = False
+    budget_fallback: StrictBool = False
 
     @model_validator(mode="after")
     def validate_usage(self) -> Self:
@@ -50,6 +51,33 @@ class LedgerRecord(Spec):
         return format(cost, "f")
 
 
+def aggregate_records(records: Iterable[LedgerRecord]) -> list[LedgerRecord]:
+    cohorts: dict[tuple[Scenario, str, TrafficClass, Tier, bool, bool], LedgerRecord] = {}
+    for row in records:
+        key = (
+            row.scenario,
+            row.workload_id,
+            row.traffic_class,
+            row.tier,
+            row.cached_input_tokens > 0,
+            row.budget_fallback,
+        )
+        prior = cohorts.get(key)
+        if prior is None:
+            cohorts[key] = row
+            continue
+        cohorts[key] = prior.model_copy(
+            update={
+                "requests": prior.requests + row.requests,
+                "input_tokens": prior.input_tokens + row.input_tokens,
+                "output_tokens": prior.output_tokens + row.output_tokens,
+                "cached_input_tokens": prior.cached_input_tokens + row.cached_input_tokens,
+                "estimated_cost_usd": prior.estimated_cost_usd + row.estimated_cost_usd,
+            }
+        )
+    return list(cohorts.values())
+
+
 def write_ledger_json(path: Path, records: tuple[LedgerRecord, ...]) -> None:
     rows = [record.model_dump(mode="json", by_alias=True) for record in records]
     path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
@@ -60,4 +88,7 @@ def write_ledger_csv(path: Path, records: tuple[LedgerRecord, ...]) -> None:
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
-        writer.writerows(record.model_dump(mode="json", by_alias=True) for record in records)
+        for record in records:
+            row = record.model_dump(mode="json", by_alias=True)
+            row["budget_fallback"] = "true" if record.budget_fallback else "false"
+            writer.writerow(row)

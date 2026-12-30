@@ -15,6 +15,8 @@ jobs:
         python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
@@ -24,7 +26,36 @@ jobs:
       - run: python -m pytest
       - run: ruff check .
       - run: ruff format --check .
+      - name: Check Git whitespace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git diff --check
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$(git hash-object -t tree /dev/null)"
+          fi
+          git diff --check "$BASE_SHA" HEAD
       - name: Verify the checked-in report
         run: |
           ai-finops report --policy examples/policy.yaml --workload examples/workloads/*.yaml --html-out examples/sample_report.html
           git diff --exit-code -- examples/sample_report.html
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python -m pip install build
+      - name: Build the sdist and wheel and smoke-test the installed CLI
+        run: |
+          package_dir="$(mktemp -d "$RUNNER_TEMP/ai-finops.XXXXXX")"
+          python -m build --outdir "$package_dir"
+          python -m venv "$package_dir/venv"
+          "$package_dir/venv/bin/python" -m pip install "$package_dir"/*.whl
+          cd "$package_dir"
+          "$package_dir/venv/bin/ai-finops" --version
+          "$package_dir/venv/bin/ai-finops" report --policy "$GITHUB_WORKSPACE/examples/policy.yaml" \
+            --workload "$GITHUB_WORKSPACE"/examples/workloads/*.yaml --html-out results/report.html
+          cmp "$GITHUB_WORKSPACE/examples/sample_report.html" results/report.html

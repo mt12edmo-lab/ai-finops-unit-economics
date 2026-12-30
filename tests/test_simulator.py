@@ -62,6 +62,17 @@ def test_shared_team_cap_and_input_order_independence(catalog, make_policy, unca
     assert [item.guarded.served for item in result.workloads] == [4, 1]
     assert result.guarded.monthly_usd == Decimal(".01125")
     assert result.events[0].triggers == ("team_monthly_cap",)
+    first_budget, second_budget = result.project_budgets
+    assert first_budget.guarded_spend_usd == Decimal(".009")
+    assert second_budget.scope_id == "project-b"
+    assert second_budget.guarded_spend_usd == Decimal(".00225")
+    assert second_budget.remaining_usd == Decimal("999.99775")
+    assert second_budget.utilization_pct == Decimal(".000225")
+    (team_budget,) = result.team_budgets
+    assert team_budget.scope_id == "team-a"
+    assert team_budget.guarded_spend_usd == result.guarded.monthly_usd
+    assert team_budget.remaining_usd == 0
+    assert team_budget.utilization_pct == 100
 
 
 def test_shared_project_cap(catalog, make_policy, uncached_frontier):
@@ -85,7 +96,9 @@ def test_token_ceiling_counts_all_tokens_and_cannot_be_bypassed(
         }
     )
     result = simulate(
-        catalog, make_policy(ceiling=ceiling, on_budget_breach="degrade_to_mini"), [workload]
+        catalog,
+        make_policy(ceiling=ceiling, on_budget_breach="degrade_to_mini", degrade_at_fraction=".5"),
+        [workload],
     )
     assert result.guarded.served == served
     assert result.guarded.degraded == 0
@@ -148,11 +161,106 @@ def test_zero_cost_usage_can_fit_into_zero_caps(catalog, make_policy, uncached_f
         routine={"input_tokens": 1000, "output_tokens": 0},
         cache={"hit_rate": "1", "input_share_reused_on_hit": "1", "cached_token_discount": "1"},
     )
-    result = simulate(catalog, make_policy(project_cap="0", team_cap="0"), [workload])
+    result = simulate(
+        catalog,
+        make_policy(
+            project_cap="0",
+            team_cap="0",
+            on_budget_breach="degrade_to_mini",
+            degrade_at_fraction=".5",
+        ),
+        [workload],
+    )
     assert result.guarded.served == 4
     assert result.guarded.monthly_usd == 0
     assert not result.events
     assert savings_pct(Decimal(0), Decimal(0)) is None
+    for budget in (*result.project_budgets, *result.team_budgets):
+        assert budget.monthly_cap_usd == budget.remaining_usd == budget.guarded_spend_usd == 0
+        assert budget.utilization_pct is None
+
+
+@pytest.mark.parametrize(
+    "project_cap, team_cap, triggers",
+    [
+        (".09", ".20", ("project_soft_threshold",)),
+        (".20", ".09", ("team_soft_threshold",)),
+        (".09", ".09", ("project_soft_threshold", "team_soft_threshold")),
+    ],
+)
+def test_soft_threshold_preserves_throughput(
+    catalog, make_policy, uncached_frontier, project_cap, team_cap, triggers
+):
+    workload = uncached_frontier(monthly_requests=100)
+    params = {
+        "project_cap": project_cap,
+        "team_cap": team_cap,
+        "on_budget_breach": "degrade_to_mini",
+    }
+    hard = simulate(catalog, make_policy(**params), [workload])
+    soft = simulate(catalog, make_policy(**params, degrade_at_fraction=".5"), [workload])
+    assert hard.guarded.served == 40
+    assert soft.guarded.served == 100
+    assert soft.guarded.degraded == 80
+    assert soft.guarded.monthly_usd == Decimal(".0522")
+    (event,) = soft.events
+    assert event.triggers == triggers
+    assert event.requests == event.degraded_requests == 80
+    assert event.blocked_requests == 0
+
+
+def test_soft_fallback_is_limited_by_both_hard_caps(catalog, make_policy, uncached_frontier):
+    policy = make_policy(
+        project_cap=".0234",
+        team_cap=".0234",
+        on_budget_breach="degrade_to_mini",
+        degrade_at_fraction=".5",
+    )
+    result = simulate(catalog, policy, [uncached_frontier(monthly_requests=200)])
+    assert result.guarded.served == 140
+    assert result.guarded.degraded == 135
+    assert result.guarded.blocked == 60
+    assert result.guarded.monthly_usd == Decimal(".0234")
+    assert result.project_budgets[0].remaining_usd == result.team_budgets[0].remaining_usd == 0
+
+
+def test_soft_threshold_keeps_a_cheaper_cached_route(catalog, make_policy, uncached_frontier):
+    workload = uncached_frontier(
+        routine={"input_tokens": 1000, "output_tokens": 0},
+        cache={"hit_rate": "1", "input_share_reused_on_hit": "1", "cached_token_discount": ".98"},
+    )
+    policy = make_policy(
+        project_cap=".0001",
+        on_budget_breach="degrade_to_mini",
+        degrade_at_fraction=".4",
+    )
+    result = simulate(catalog, policy, [workload])
+    assert result.guarded.served == 4
+    assert result.guarded.degraded == 0
+    assert not result.events
+
+
+def test_fallback_ledger_merges_matching_admissions(catalog, make_policy, uncached_frontier):
+    workload = uncached_frontier(
+        monthly_requests=100,
+        cache={"hit_rate": ".5", "input_share_reused_on_hit": "1"},
+    )
+    policy = make_policy(
+        project_cap=".05",
+        on_budget_breach="degrade_to_mini",
+        degrade_at_fraction=".1",
+    )
+    result = simulate(catalog, policy, [workload])
+    assert [event.degraded_requests for event in result.events] == [46, 50]
+    (fallback,) = [row for row in result.ledger if row.budget_fallback]
+    assert fallback.requests == result.guarded.degraded == 96
+    assert fallback.input_tokens == 96_000
+    assert fallback.output_tokens == 9_600
+    assert fallback.cached_input_tokens == 0
+    assert fallback.estimated_cost_usd == Decimal(".00864")
+    assert sum(row.estimated_cost_usd for row in result.ledger if row.scenario == "guarded") == (
+        result.guarded.monthly_usd
+    )
 
 
 def test_invalid_workload_set(catalog, make_policy, make_workload):

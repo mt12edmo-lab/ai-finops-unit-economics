@@ -12,7 +12,12 @@ Identifier = Annotated[
     str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$", strict=True)
 ]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
+PricingLabel = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)
+]
 Fraction = Annotated[Decimal, Field(ge=0, le=1, decimal_places=6)]
+DegradationFraction = Annotated[Decimal, Field(gt=0, le=1, decimal_places=6)]
+FULL_CAP = Decimal(1)
 Money = Annotated[Decimal, Field(ge=0, max_digits=15, decimal_places=6)]
 InputTokens = Annotated[int, Field(strict=True, ge=1, le=200_000)]
 OutputTokens = Annotated[int, Field(strict=True, ge=0, le=200_000)]
@@ -75,10 +80,24 @@ class ProjectPolicy(Spec):
     requests_per_minute: PositiveInt
     on_budget_breach: Action = "fail_closed"
     allow_complex_fallback: StrictBool = False
+    degrade_at_fraction: DegradationFraction = FULL_CAP
+
+    @model_validator(mode="after")
+    def validate_fallback(self) -> Self:
+        if self.on_budget_breach == "fail_closed":
+            if self.allow_complex_fallback:
+                raise ValueError(
+                    "allow_complex_fallback requires on_budget_breach: degrade_to_mini"
+                )
+            if self.degrade_at_fraction < FULL_CAP:
+                raise ValueError(
+                    "degrade_at_fraction below 1 requires on_budget_breach: degrade_to_mini"
+                )
+        return self
 
 
 class BudgetPolicy(Spec):
-    version: Literal[1]
+    version: Annotated[int, Field(strict=True, ge=1, le=1)]
     teams: Annotated[dict[Identifier, TeamPolicy], Field(min_length=1)]
     projects: Annotated[dict[Identifier, ProjectPolicy], Field(min_length=1)]
 

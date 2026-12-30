@@ -27,6 +27,7 @@ def write_gateway(path: Path, policy: BudgetPolicy) -> None:
                     "fallback": {
                         "tier": "fast_mini",
                         "allow_complex": project.allow_complex_fallback,
+                        "degrade_at_fraction": format(project.degrade_at_fraction, "f"),
                         "assume_cache_miss": True,
                         "require_lower_cost": True,
                         "recheck_caps": True,

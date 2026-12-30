@@ -9,7 +9,16 @@ from typing import Literal, Self
 
 from pydantic import HttpUrl, model_validator
 
-from ai_finops.config import Identifier, Label, Money, Provider, Spec, Tier, parse_yaml, read_yaml
+from ai_finops.config import (
+    Identifier,
+    Money,
+    PricingLabel,
+    Provider,
+    Spec,
+    Tier,
+    parse_yaml,
+    read_yaml,
+)
 
 PROVIDERS: tuple[Provider, ...] = ("aws.bedrock", "azure.ai.openai", "gcp.vertex_ai")
 TIERS: tuple[Tier, ...] = ("frontier", "balanced", "fast_mini")
@@ -58,7 +67,8 @@ class ModelRate(Spec):
 
 class ProviderRates(Spec):
     source: HttpUrl
-    rate_scope: Label
+    pricing_page: HttpUrl | None = None
+    rate_scope: PricingLabel
     tiers: dict[Tier, ModelRate]
 
     @model_validator(mode="after")
@@ -73,7 +83,7 @@ class ProviderRates(Spec):
 class PricingCatalog(Spec):
     effective_date: date
     currency: Literal["USD"]
-    disclaimer: Label
+    disclaimer: PricingLabel
     providers: dict[Provider, ProviderRates]
 
     @model_validator(mode="after")
